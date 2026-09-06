@@ -576,9 +576,15 @@ def submit_note(root: Path, session_id: str, chapter: int, text: str) -> dict[st
             (session_id,),
         ).fetchall()
         current = int(remaining[0]["chapter_index"]) if remaining else chapter
+        # E2E defect 4: adding a post-finalize note must not silently
+        # un-finalize the session and close the full-scope gate behind the
+        # user's back.
+        new_status = "active" if remaining else "ready_to_finalize"
+        if session["status"] == "finalized":
+            new_status = "finalized"
         con.execute(
             "UPDATE reading_sessions SET current_chapter = ?, status = ?, updated_at = ? WHERE session_id = ?",
-            (current, "active" if remaining else "ready_to_finalize", stamp, session_id),
+            (current, new_status, stamp, session_id),
         )
         con.commit()
     finally:
@@ -738,10 +744,17 @@ def full_scope_guard(
         bad = [
             int(row["chapter_index"])
             for row in logs
-            if int(row["chapter_index"]) in needed and LEVEL_ORDER[row["coverage_level"]] < LEVEL_ORDER[LEVEL_L2]
+            if int(row["chapter_index"]) in needed
+            and LEVEL_ORDER[row["coverage_level"]] < LEVEL_ORDER[LEVEL_L2]
+            # E2E defect 3: a submitted note proves the chapter was actually
+            # read. Manual `read-next --chapter N` always stores L1_SKIMMED,
+            # which made the anchor-near requirement unreachable and locked
+            # full continuation for most chapters even in a finalized 100%
+            # session.
+            and not (row["summary_path"] or row["status"] == "completed")
         ]
         if bad:
-            return False, blocked_payload(status, "Full continuation requires anchor-near chapters at L2 or L3.", bad)
+            return False, blocked_payload(status, "Full continuation requires anchor-near chapters read at L2+ (or with submitted notes).", bad)
 
     if not allow_unfinalized and not status["finalized"]:
         return False, blocked_payload(

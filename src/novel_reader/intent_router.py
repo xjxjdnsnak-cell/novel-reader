@@ -180,8 +180,18 @@ def result(intent: str, confidence: float, reason: str, text: str, **extra: Any)
     return IntentResult(intent=intent, confidence=confidence, reason=reason, suggested_args=args)
 
 
+# E2E defect 7: the keyword rules were simplified-Chinese-only, so questions
+# written in the script of traditional-Chinese classics (是誰/讀到哪) never
+# routed. A compact per-char translation table over the router's own keyword
+# vocabulary normalizes traditional input before matching — deliberately no
+# heavyweight opencc dependency.
+_TRAD = "誰裡讀態進蓋幾節內開門問題對於為麼樣長發現這個們邊處條圖譜風語寫餾優點術線綱歷時間勢設狀況鍵詞應該幹話說講幫讓續種類還戰視與錄據當齣萬廢驗書揮愛遠運過裝藝術傳節"
+_SIMP = "谁里读态进盖几节内开门问题对于为么样长发现这个们边处条图谱风语写馏优点术线纲历时间势设状况键词应该干话说讲帮让续种类还战视与录据当出万废验书挥爱远运过装艺术传节"
+_TRAD_TO_SIMP = str.maketrans(_TRAD, _SIMP)
+
+
 def classify_request(text: str) -> IntentResult:
-    raw = text.strip()
+    raw = text.strip().translate(_TRAD_TO_SIMP)
     lowered = normalize_text(raw)
     query = clean_query(raw)
 

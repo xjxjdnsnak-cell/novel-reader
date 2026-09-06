@@ -1,4 +1,9 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python
+"""E2E defect 6 fix: the previous shebang (`#!/usr/bin/env python3`) hit the
+WindowsApps python3.exe stub on Windows, which exits 49 with zero output when
+this file is executed directly from a shell. `python` resolves a real
+interpreter on every supported setup; `bin/novel-reader.cmd` remains the
+Windows-native entry that prints which interpreter it uses."""
 from pathlib import Path
 import sys
 
@@ -12,4 +17,3 @@ from novel_reader.cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

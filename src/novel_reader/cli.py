@@ -331,6 +331,92 @@ def detect_chapters(text: str, starts: list[int] | None = None) -> list[dict[str
     return chapters
 
 
+def _cjk_char_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    return cjk / len(text)
+
+
+_CJK_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "兩": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CJK_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000, "萬": 10000}
+
+
+def _parse_cjk_number(text: str) -> int | None:
+    """Parse the Chinese numeral inside a 第N回-style heading (up to 万)."""
+    total = 0
+    section = 0
+    for ch in text:
+        if ch in _CJK_DIGITS:
+            section = section * 10 + _CJK_DIGITS[ch]
+        elif ch in _CJK_UNITS:
+            unit = _CJK_UNITS[ch]
+            if unit >= 10000:
+                total = (total + section) * unit if (total + section) else unit
+            else:
+                total += (section if section else 1) * unit
+            section = 0
+        elif ch.isdigit():
+            section = section * 10 + int(ch)
+        else:
+            return None
+    number = total + section
+    return number or None
+
+
+def _chapter_number(title: str) -> int | None:
+    match = re.search(r"第([0-9０-９一二三四五六七八九十百千万萬零〇两兩]+)[章节回卷部集篇]", title)
+    if not match:
+        return None
+    raw = match.group(1)
+    if raw.isdigit():
+        return int(raw)
+    return _parse_cjk_number(raw)
+
+
+def _filter_non_cjk_chapters(chapters: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, str]:
+    """Drop overwhelmingly-ASCII chapters from a CJK-dominant book and warn
+    on numbering gaps (E2E defect 5: Project Gutenberg license headings like
+    "Section 1. General Terms of Use" used to become chapters 110-115, and
+    books with missing heading lines silently merged dozens of chapters).
+    """
+    if not chapters:
+        return chapters, 0, ""
+    # The book counts as CJK-dominant only when MOST of its chapters are
+    # CJK-heavy; a genuinely mixed-language book is left untouched.
+    cjk_heavy = sum(1 for ch in chapters if _cjk_char_ratio(ch["text"]) >= 0.6)
+    if cjk_heavy < max(1, len(chapters) // 2 + len(chapters) % 2):
+        return chapters, 0, ""
+
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    for chapter in chapters:
+        if _cjk_char_ratio(chapter["text"]) < 0.2:
+            dropped += 1
+            continue
+        kept.append(chapter)
+    for index, chapter in enumerate(kept, start=1):
+        chapter["chapter_index"] = index
+
+    gap_warning = ""
+    previous: int | None = None
+    for chapter in kept:
+        number = _chapter_number(chapter["title"])
+        if number is None:
+            continue
+        if previous is not None and number > previous + 1:
+            gap_warning = (
+                f"检测到章节编号断档（第{previous}回之后直接是第{number}回），"
+                f"部分章节可能缺少标题行而被合并进前一章。"
+            )
+            break
+        previous = number
+    return kept, dropped, gap_warning
+
+
 def chunk_chapter(chapter: dict[str, Any], chunk_chars: int, overlap_chars: int, starts: list[int]) -> list[dict[str, Any]]:
     text = chapter["text"]
     if chunk_chars <= overlap_chars:
@@ -420,6 +506,14 @@ def command_ingest(args: argparse.Namespace) -> int:
     starts = line_starts(text)
     total_chars = len(text)
     chapters = detect_chapters(text, starts)
+    chapters, dropped_non_cjk, gap_warning = _filter_non_cjk_chapters(chapters)
+    if dropped_non_cjk:
+        print(
+            f"警告：已忽略 {dropped_non_cjk} 个非正文章节（英文许可证/版权页等），不计入索引。",
+            file=sys.stderr,
+        )
+    if gap_warning:
+        print(f"警告：{gap_warning}", file=sys.stderr)
     chunks: list[dict[str, Any]] = []
     for chapter in chapters:
         chunks.extend(chunk_chapter(chapter, args.chunk_chars, args.overlap_chars, starts))
@@ -866,6 +960,11 @@ def command_map(args: argparse.Namespace) -> int:
     content = render_map(manifest, load_summaries(target))
     out = target / "maps" / "book-map.md"
     out.write_text(content, encoding="utf-8")
+    # E2E defect 9: the map was written to disk but never shown, unlike
+    # outline which prints to the terminal. Print it in human-readable mode;
+    # with --json the stdout JSON contract must stay intact.
+    if not getattr(args, "json", False):
+        print(content)
     return {"ok": True, "path": str(out)}
 
 
@@ -948,12 +1047,30 @@ def split_paragraphs(text: str) -> list[str]:
 
 
 def _dialogue_char_total(text: str) -> int:
-    """Unclamped dialogue character count (see :func:`dialogue_char_count`)."""
+    """Unclamped dialogue character count (see :func:`dialogue_char_count`).
+
+    Quote-enclosed characters and dialogue-line characters are counted
+    disjointly (E2E defect 8): a line like 操大怒曰：「…」 used to contribute
+    its quote characters twice, inflating dialogue_ratio above 1.
+    """
+    quote_spans: list[tuple[int, int]] = []
     total = 0
     for pattern in DIALOGUE_QUOTE_PATTERNS:
-        total += sum(len(match.group(1)) for match in pattern.finditer(text))
-    dialogue_lines = [line.strip() for line in text.splitlines() if DIALOGUE_LINE_PATTERN.search(line)]
-    total += sum(min(len(line), 160) for line in dialogue_lines)
+        for match in pattern.finditer(text):
+            quote_spans.append((match.start(1), match.end(1)))
+            total += len(match.group(1))
+
+    for line_match in re.finditer(r"[^\n]+", text):
+        line = line_match.group(0)
+        if not DIALOGUE_LINE_PATTERN.search(line):
+            continue
+        line_start = line_match.start()
+        outside_quotes = sum(
+            1
+            for offset in range(len(line))
+            if not any(start <= line_start + offset < end for start, end in quote_spans)
+        )
+        total += min(outside_quotes, 160)
     return total
 
 
@@ -2148,9 +2265,15 @@ def _check_sqlite_fts5() -> dict[str, Any]:
 
 def _check_flask_installed() -> dict[str, Any]:
     try:
-        import flask  # noqa: F401
+        from importlib.metadata import PackageNotFoundError, version
 
-        return _doctor_check("flask_installed", True, f"flask {flask.__version__}", "info")
+        try:
+            flask_version = version("flask")
+        except PackageNotFoundError:
+            flask_version = "unknown"
+        # E2E defect 10: flask.__version__ emits a DeprecationWarning on
+        # every doctor run; importlib.metadata is the supported interface.
+        return _doctor_check("flask_installed", True, f"flask {flask_version}", "info")
     except ImportError as exc:
         return _doctor_check("flask_installed", False, f"flask not installed: {exc}", "warn")
 
@@ -2512,6 +2635,17 @@ def main(argv: list[str] | None = None) -> int:
     except NovelReaderJsonError as exc:
         print_json(exc.payload)
         return exc.return_code
+    except UnicodeEncodeError as exc:
+        # E2E defect 11 (risk): stock cp936 Windows consoles cannot encode
+        # every character in a novel; fail with guidance instead of a
+        # traceback. NOTE: must precede the ValueError clause —
+        # UnicodeEncodeError is one of its subclasses.
+        print(
+            f"novel-reader: 当前控制台编码无法输出部分字符（{exc.reason}）。"
+            "请在 UTF-8 终端运行（chcp 65001），或加 --json 将结果重定向到文件。",
+            file=sys.stderr,
+        )
+        return 1
     except (NovelReaderError, ValueError) as exc:
         print(f"novel-reader: {exc}", file=sys.stderr)
         return 1

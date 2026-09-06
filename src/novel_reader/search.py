@@ -117,7 +117,10 @@ def fts_search(con: sqlite3.Connection, query: str, top: int, context_chars: int
             "chapter_title": row["chapter_title"],
             "line_start": row["line_start"],
             "line_end": row["line_end"],
-            "score": float(row["rank"]),
+            # bm25 is better-when-more-negative; expose a positive score where
+            # higher means more relevant (E2E defect 1: the raw negative rank
+            # used to leak into the output and sort worst-first).
+            "score": -float(row["rank"]),
             "source": "fts",
             "snippet": snippet(row["text"], terms, context_chars),
         }
@@ -332,6 +335,24 @@ def semantic_search(
         con.close()
 
 
+def cjk_shingles(query: str) -> list[str]:
+    """CJK 2-gram shingles for natural-language fallback queries.
+
+    ``split_terms`` has no CJK segmentation, so an unsegmented sentence like
+    「赤壁之戰是誰指揮的」 becomes one substring term that matches nothing
+    (E2E defect 2). Shingling every CJK run into overlapping bigrams gives
+    the multi-term LIKE scorer something to rank chunks by coverage.
+    """
+    shingles: list[str] = []
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", query):
+        if len(run) <= 3:
+            shingles.append(run)
+            continue
+        for index in range(len(run) - 1):
+            shingles.append(run[index : index + 2])
+    return list(dict.fromkeys(shingles))
+
+
 def search_book(
     root: Path,
     book_id: str,
@@ -352,10 +373,14 @@ def search_book(
         if manifest.get("fts_enabled"):
             fts_results = fts_search(con, query, top, context_chars)
         results.extend(fts_results)
-        # Audit P-2: the LIKE pass is a full-table substring scan. When FTS
-        # already returned the requested number of results there is nothing
-        # left for LIKE to add, so skip it entirely.
-        if len(fts_results) < top:
+        # Audit P-2 skipped the LIKE full-scan whenever FTS filled `top`.
+        # That starves CJK queries: the unicode61 tokenizer treats a whole
+        # Chinese sentence as one token, so FTS only matches terms isolated
+        # by punctuation while the real high-recall chunks hide inside long
+        # runs (E2E defect 1: the chunk containing 曹操 38 times was absent).
+        # Keep the skip only for ASCII queries, where FTS tokenization works.
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in query)
+        if len(fts_results) < top or has_cjk:
             results.extend(like_search(con, query, top * 2, context_chars))
 
         deduped: dict[str, dict[str, Any]] = {}
@@ -368,7 +393,20 @@ def search_book(
                 item["score"] = max(float(existing["score"]), float(item["score"]))
                 deduped[item["chunk_id"]] = item
         merged = list(deduped.values())
-        merged.sort(key=lambda item: (item["source"] != "like", float(item["score"])), reverse=True)
-        return merged[:top]
+        # All scores are now "higher is more relevant" (positive bm25
+        # magnitude for FTS, hit counts for LIKE), so one uniform sort works.
+        merged.sort(key=lambda item: float(item["score"]), reverse=True)
+        if merged:
+            return merged[:top]
+        # E2E defect 2: a natural-language CJK question whose terms match
+        # nothing still deserves evidence. Retry with 2-gram shingles ranked
+        # by coverage and flag the results as fuzzy.
+        shingles = cjk_shingles(query)
+        if not shingles or " ".join(shingles) == query.strip():
+            return []
+        fuzzy = like_search(con, " ".join(shingles), top * 2, context_chars)
+        for item in fuzzy:
+            item["source"] = "like+fuzzy"
+        return fuzzy[:top]
     finally:
         con.close()
