@@ -170,7 +170,7 @@ def test_traditional_questions_route_like_simplified():
 # ---------------------------------------------------------------------------
 
 def test_dialogue_count_is_disjoint():
-    from novel_reader.cli import _dialogue_char_total
+    from novel_reader.stylestats import _dialogue_char_total
 
     text = "他曰：「甲乙丙丁」，然后说道：天命所归，不可逆转。"
     total = _dialogue_char_total(text)

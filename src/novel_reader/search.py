@@ -241,7 +241,7 @@ def resolve_embedding_config(model: str | None = None) -> tuple[str, str, str]:
             # Audit S-4: never send novel text to a remote endpoint implicitly.
             # If an API key exists but no explicit base_url was configured,
             # refuse instead of defaulting to https://api.openai.com/v1.
-            from .cli import NovelReaderError
+            from .exceptions import NovelReaderError
 
             raise NovelReaderError(
                 "检测到 NOVEL_READER_EMBED_API_KEY，但未配置 NOVEL_READER_EMBED_BASE_URL。"
@@ -261,7 +261,7 @@ def embed_texts(texts: list[str], provider: str, model: str) -> list[list[float]
     # Lazy import to avoid a circular import: cli.py imports names from this
     # module at the top level, so this module must not import from cli at the
     # module level. NovelReaderError is only needed here when raising.
-    from .cli import NovelReaderError
+    from .exceptions import NovelReaderError
 
     if provider != "openai-compatible":
         raise NovelReaderError("目前只实现 openai-compatible embedding provider。")
