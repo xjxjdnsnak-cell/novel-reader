@@ -9,7 +9,7 @@ _LOCATOR = (r"(?:chunk_id\s+)?(c[0-9]{4,}-[0-9]{3,})\s*[,，]\s*第\s*([0-9]+)\s
             r"\s*[,，]\s*行\s*([0-9]+)\s*[-–—至]\s*([0-9]+)")
 _BODY = rf"\s*(?:{TAG}(?:[、,，;；\s]+{TAG})*|{_LOCATOR})\s*"
 GROUP = re.compile(rf"\[{_BODY}\]|【{_BODY}】|［{_BODY}］|（{_BODY}）|\({_BODY}\)")
-_LOOSE = re.compile(r"(?<![a-z0-9_])[cn]\d{3,}(?:[-－]\d*)?|(?<=[\[【［（(])[cn]\d+", re.I)
+_LOOSE = re.compile(r"(?<![a-z0-9_])[cn]\d{3,}(?:[-－]\d*)?|(?<=[\[【［（(])[cn]\d+", re.IGNORECASE)
 
 _PLACE = (r"(?P<open>[(（【\[]?)(?=第[0-9]|行[0-9])(?:第(?P<chapter>[0-9]+)章)?"
           r"(?:[,，:：|]?[(（]?(?P<lead>行|第)?(?P<lo>[0-9]+)(?:[-–—至～~](?P<hi>[0-9]+))?(?P<trail>行)?)?"
@@ -79,11 +79,15 @@ def _valid_location(cid, ch, lo, hi, sources):
         return False
     if lo is None:
         return True
-    row = (sources or {}).get(cid, {})
-    return 0 < int(lo) <= int(hi) and (
-        sources is None or (row.get("line_start", 0) > 0
-                            and row["line_start"] <= int(lo) <= int(hi) <= row.get("line_end", 0))
-    )
+    lo, hi = int(lo), int(hi)
+    if sources is None:
+        return 0 < lo <= hi
+    row = sources.get(cid, {})
+    if not 0 < row.get("line_start", 0) <= lo <= hi <= row.get("line_end", 0):
+        return False
+    # A reread can show two distant excerpts from a single chunk. The lines
+    # elided in between are not evidence, even inside the chunk's outer range.
+    return "spans" not in row or any(s["line_start"] <= lo <= hi <= s["line_end"] for s in row["spans"])
 
 
 def parse(text, sources=None):
@@ -123,6 +127,13 @@ def source_map(packet, limit=None):
     if any(type(v) is not int or v < 0 for v in caps):
         raise ValueError("阅读范围不合法")
     source = {}
+    if packet.get("memory_first") and not notes:
+        # A partially read chapter may supply chunks but never its end-of-chapter note.
+        source.update(
+            source_map(
+                {"notes_only": True, "reading_limit": end, "note_sources": packet["note_sources"]}, limit
+            )
+        )
     for row in packet["note_sources" if notes else "evidence"]:
         cid = row["note_id" if notes else "chunk_id"]
         chapter = row["chapter_index"]
